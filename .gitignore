@@ -40,3 +40,6 @@ Thumbs.db
 # Cloudflare Workers
 .wrangler/
 dist/
+
+# Claude Code 本地私有说明（不提交）
+CLAUDE.local.md
