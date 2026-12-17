@@ -1816,7 +1816,7 @@ body::before {
     border-right: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
     border-bottom: 1px solid color-mix(in srgb, var(--border-color) 72%, transparent);
     background: color-mix(in srgb, var(--bg-primary) 94%, black);
-    transform: translate(calc(-50% + var(--three-net-tooltip-shift, 0px)), 3px) rotate(45deg) scale(.98);
+    transform: translate(-50%, 3px) rotate(45deg) scale(.98);
 }
 
 .three-net-bucket:hover::before,
@@ -1825,8 +1825,9 @@ body::before {
     transform: translate(calc(-50% + var(--three-net-tooltip-shift, 0px)), 0) scale(1);
 }
 
+/* The box moves inside the card; the arrow stays on the bucket. */
 .three-net-bucket:hover::after {
-    transform: translate(calc(-50% + var(--three-net-tooltip-shift, 0px)), 0) rotate(45deg) scale(1);
+    transform: translate(-50%, 0) rotate(45deg) scale(1);
 }
 
 .net-indicator {
