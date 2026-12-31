@@ -17,6 +17,11 @@ export const normalizeLiveSocketTimeoutMinutes = (value) => {
     : 0
 }
 
+const LIVE_SOCKET_HEARTBEAT_CHECK_MS = 15000
+const LIVE_SOCKET_HEARTBEAT_IDLE_MS = 45000
+const LIVE_SOCKET_HEARTBEAT_TIMEOUT_MS = 15000
+const LIVE_SOCKET_SLOW_RECONNECT_DELAY_MS = 60000
+
 export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverIds = []) => {
   const { onUpdate, onStatus, onMessage, onTimeout } = handlers
   const timeoutMinutes = normalizeLiveSocketTimeoutMinutes(handlers.timeoutMinutes)
@@ -29,6 +34,10 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   let reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
   let reconnectAttempts = 0
   let connectionLifetimeTimer = null
+  let heartbeatTimer = null
+  let lastActivityAt = 0
+  let pingSentAt = 0
+  let onlineListenerAttached = false
   const MAX_REPLAY_DELAY = 120000
   let isConnected = false
   const replayTimers = new Set()
@@ -76,6 +85,74 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     if (!connectionLifetimeTimer) return
     clearTimeout(connectionLifetimeTimer)
     connectionLifetimeTimer = null
+  }
+
+  const clearHeartbeatTimer = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer)
+      heartbeatTimer = null
+    }
+    pingSentAt = 0
+  }
+
+  const startHeartbeatTimer = (socket) => {
+    clearHeartbeatTimer()
+    lastActivityAt = Date.now()
+    pingSentAt = 0
+    heartbeatTimer = setInterval(() => {
+      if (socket !== ws || manualClose) {
+        clearHeartbeatTimer()
+        return
+      }
+      const nowTs = Date.now()
+      if (pingSentAt > 0) {
+        if (nowTs - pingSentAt >= LIVE_SOCKET_HEARTBEAT_TIMEOUT_MS) {
+          ws = null
+          clearHeartbeatTimer()
+          clearConnectionLifetimeTimer()
+          setStatus(false, 'heartbeat timeout')
+          try { socket.close(4000, 'heartbeat timeout') } catch (_) {}
+          scheduleReconnect()
+        }
+        return
+      }
+      if (nowTs - lastActivityAt >= LIVE_SOCKET_HEARTBEAT_IDLE_MS) {
+        pingSentAt = nowTs
+        try {
+          socket.send(JSON.stringify({ type: 'ping' }))
+        } catch (_) {
+          ws = null
+          clearHeartbeatTimer()
+          clearConnectionLifetimeTimer()
+          setStatus(false, 'heartbeat send failed')
+          try { socket.close() } catch (_) {}
+          scheduleReconnect()
+        }
+      }
+    }, LIVE_SOCKET_HEARTBEAT_CHECK_MS)
+  }
+
+  const handleOnline = () => {
+    if (manualClose || isConnected || ws) return
+    reconnectAttempts = 0
+    reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    connect()
+  }
+
+  const attachOnlineListener = () => {
+    if (onlineListenerAttached || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    window.addEventListener('online', handleOnline)
+    onlineListenerAttached = true
+  }
+
+  const detachOnlineListener = () => {
+    if (!onlineListenerAttached || typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return
+    window.removeEventListener('online', handleOnline)
+    onlineListenerAttached = false
   }
 
   const normalizeReplayTimestamp = (value, fallback = Date.now()) => {
@@ -144,6 +221,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
 
   const connect = () => {
     manualClose = false
+    attachOnlineListener()
     let socket = null
     try {
       const url = new URL(`${getWsBaseByIndex(apiIndex)}/api/ws`)
@@ -174,6 +252,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
         }))
       } catch (_) {}
       setStatus(true, 'connected')
+      startHeartbeatTimer(socket)
 
       clearConnectionLifetimeTimer()
       if (maxConnectionDurationMs === 0) return
@@ -181,6 +260,8 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
         if (socket !== ws) return
         connectionLifetimeTimer = null
         manualClose = true
+        detachOnlineListener()
+        clearHeartbeatTimer()
         clearReplayTimers()
         try { socket.close(1000, 'connection lifetime exceeded') } catch (_) {}
         if (typeof onTimeout === 'function') {
@@ -191,11 +272,13 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
 
     socket.addEventListener('message', (event) => {
       if (socket !== ws) return
+      lastActivityAt = Date.now()
+      pingSentAt = 0
       let msg = null
       try {
         msg = typeof event.data === 'string' ? JSON.parse(event.data) : null
       } catch (_) { return }
-      if (!msg) return
+      if (!msg || msg.type === 'pong') return
 
       if (shouldReplay && msg.type === 'batchUpdate') {
         replayBatch(msg)
@@ -206,6 +289,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     socket.addEventListener('close', (event) => {
       if (socket !== ws) return
       ws = null
+      clearHeartbeatTimer()
       clearConnectionLifetimeTimer()
       setStatus(false, event.reason || 'disconnected')
       scheduleReconnect()
@@ -221,18 +305,16 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   const scheduleReconnect = () => {
     if (manualClose) return
     if (reconnectTimer) return
-    if (reconnectAttempts >= TIME.MAX_RECONNECT_ATTEMPTS) {
-      setStatus(false, 'max reconnect attempts reached')
-      return
-    }
-
+    const delay = reconnectAttempts >= TIME.MAX_RECONNECT_ATTEMPTS
+      ? LIVE_SOCKET_SLOW_RECONNECT_DELAY_MS
+      : reconnectDelay
+    reconnectAttempts++
+    reconnectDelay = Math.min(reconnectDelay * 2, TIME.RECONNECT_MAX_DELAY_MS)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
-      reconnectAttempts++
-      const delay = reconnectDelay
-      reconnectDelay = Math.min(reconnectDelay * 2, TIME.RECONNECT_MAX_DELAY_MS)
-      setTimeout(connect, delay)
-    }, 50)
+      if (manualClose) return
+      connect()
+    }, delay)
   }
 
   connect()
@@ -241,6 +323,8 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     close() {
       manualClose = true
       reconnectAttempts = TIME.MAX_RECONNECT_ATTEMPTS
+      detachOnlineListener()
+      clearHeartbeatTimer()
       clearReplayTimers()
       clearConnectionLifetimeTimer()
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
@@ -250,6 +334,8 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     reconnect() {
       manualClose = false
       reconnectAttempts = 0
+      reconnectDelay = TIME.RECONNECT_INITIAL_DELAY_MS
+      clearHeartbeatTimer()
       clearReplayTimers()
       clearConnectionLifetimeTimer()
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }

@@ -386,7 +386,7 @@ import { TIME, DEFAULT_SITE_TITLE, STORAGE, LATENCY_WINDOW } from '../utils/cons
 import { normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js'
 import { normalizeDashboardView, normalizeDisplayMode, resolveDisplayMode } from '../utils/displayMode.js'
 import { getPlaybackElapsedMs, resolvePlaybackCursor } from '../utils/playback.js'
-import { applyLiveLatencySample } from '../utils/liveLatencyWindow.js'
+import { applyLiveLatencySample, countSkippedLatencyBuckets, hasStaleLatencyWindow } from '../utils/liveLatencyWindow.js'
 import { getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from '../utils/themeOptions.js'
 import {
   CURRENCY_SYMBOLS,
@@ -875,10 +875,16 @@ const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null)
   }, displayTs, now.value)
 
   if (idx >= 0) {
+    const skippedBuckets =
+      countSkippedLatencyBuckets(existing.ping, sampleTs) +
+      countSkippedLatencyBuckets(existing.loss, sampleTs)
     // 定制：首页波形最右一格跟随实时值，跨过时间格时整体左移一格
     merged.ping = applyLiveLatencySample(existing.ping, data, sampleTs, 'ping')
     merged.loss = applyLiveLatencySample(existing.loss, data, sampleTs, 'loss')
     servers.value[idx] = { ...servers.value[idx], ...merged }
+    if (skippedBuckets > 0) {
+      refreshDashboardAfterGap()
+    }
   } else {
     servers.value.push({ ...merged, name: serverId })
   }
@@ -991,97 +997,139 @@ const loadDashboardConfig = async () => {
   }
 }
 
-const refreshData = async () => {
-  const bases = getApiBases()
-  const isMultiSite = bases.length > 1
-  playbackBuffers.clear()
+const LATENCY_GAP_REFRESH_COOLDOWN_MS = 60000
+const LATENCY_GAP_RETRY_COOLDOWN_MS = 5000
+let activeRefreshPromise = null
+let lastGapRefreshAt = 0
+let lastGapRefreshAttemptAt = 0
 
-  if (isMultiSite) {
-    sitesRemaining.value = bases.length
-    hasCorsError.value = null
+const refreshData = async ({ keepExistingOnEmpty = false } = {}) => {
+  if (activeRefreshPromise) return activeRefreshPromise
+  activeRefreshPromise = (async () => {
+    const bases = getApiBases()
+    const isMultiSite = bases.length > 1
+    let updated = false
 
-    try {
-      const data = await fetchServersAllWithProgress((data) => {
-        const rawServers = Array.isArray(data.servers)
-          ? data.servers
-          : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
+    if (isMultiSite) {
+      sitesRemaining.value = bases.length
+      hasCorsError.value = null
 
-        servers.value = mergeServersIntoList(rawServers)
-        recomputeStats(now.value)
+      try {
+        const data = await fetchServersAllWithProgress((data) => {
+          const rawServers = Array.isArray(data.servers)
+            ? data.servers
+            : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
 
-        sysConfig.value = {
-          show_price: data.sysConfig?.show_price ?? true,
-          show_expire: data.sysConfig?.show_expire ?? true,
-          show_tf: data.sysConfig?.show_tf ?? true,
-          show_three_net_details: data.sysConfig?.show_three_net_details ?? false,
-          custom_ct_name: data.sysConfig?.custom_ct_name || sysConfig.value.custom_ct_name,
-          custom_cu_name: data.sysConfig?.custom_cu_name || sysConfig.value.custom_cu_name,
-          custom_cm_name: data.sysConfig?.custom_cm_name || sysConfig.value.custom_cm_name,
-          custom_bd_name: data.sysConfig?.custom_bd_name || sysConfig.value.custom_bd_name,
-          node_1_name: data.sysConfig?.node_1_name || sysConfig.value.node_1_name,
-          node_2_name: data.sysConfig?.node_2_name || sysConfig.value.node_2_name,
-          node_3_name: data.sysConfig?.node_3_name || sysConfig.value.node_3_name,
-          node_4_name: data.sysConfig?.node_4_name || sysConfig.value.node_4_name,
-          frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes,
-          display_mode: normalizeDisplayMode(data.sysConfig?.display_mode),
-          site_title: sysConfig.value.site_title || DEFAULT_SITE_TITLE,
-          theme_options: sysConfig.value.theme_options,
-          latency_window: data.sysConfig?.latency_window || sysConfig.value.latency_window
+          if (!keepExistingOnEmpty || rawServers.length > 0) {
+            playbackBuffers.clear()
+            servers.value = mergeServersIntoList(rawServers)
+            recomputeStats(now.value)
+            updated = rawServers.length > 0
+          }
+
+          sysConfig.value = {
+            show_price: data.sysConfig?.show_price ?? true,
+            show_expire: data.sysConfig?.show_expire ?? true,
+            show_tf: data.sysConfig?.show_tf ?? true,
+            show_three_net_details: data.sysConfig?.show_three_net_details ?? false,
+            custom_ct_name: data.sysConfig?.custom_ct_name || sysConfig.value.custom_ct_name,
+            custom_cu_name: data.sysConfig?.custom_cu_name || sysConfig.value.custom_cu_name,
+            custom_cm_name: data.sysConfig?.custom_cm_name || sysConfig.value.custom_cm_name,
+            custom_bd_name: data.sysConfig?.custom_bd_name || sysConfig.value.custom_bd_name,
+            node_1_name: data.sysConfig?.node_1_name || sysConfig.value.node_1_name,
+            node_2_name: data.sysConfig?.node_2_name || sysConfig.value.node_2_name,
+            node_3_name: data.sysConfig?.node_3_name || sysConfig.value.node_3_name,
+            node_4_name: data.sysConfig?.node_4_name || sysConfig.value.node_4_name,
+            frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes,
+            display_mode: normalizeDisplayMode(data.sysConfig?.display_mode),
+            site_title: sysConfig.value.site_title || DEFAULT_SITE_TITLE,
+            theme_options: sysConfig.value.theme_options,
+            latency_window: data.sysConfig?.latency_window || sysConfig.value.latency_window
+          }
+
+          if (data.corsErrorSites?.length && !hasCorsError.value) hasCorsError.value = [...data.corsErrorSites]
+          if (isLoading.value) isLoading.value = false
+          drawMarkers()
+          sitesRemaining.value = Math.max(0, sitesRemaining.value - 1)
+        })
+        if (!keepExistingOnEmpty || updated) {
+          replayLatestReportUpdates(data)
         }
+      } catch (e) {
+        console.log('[INFO] Multi-site refresh error:', e)
+      }
 
-        if (data.corsErrorSites?.length && !hasCorsError.value) hasCorsError.value = [...data.corsErrorSites]
-        if (isLoading.value) isLoading.value = false
-        drawMarkers()
-        sitesRemaining.value = Math.max(0, sitesRemaining.value - 1)
-      })
+      isLoading.value = false
+      return updated
+    }
+
+    // Single-site fallback
+    try {
+      const data = await fetchServersAll()
+      if (!data) return false
+
+      const rawServers = Array.isArray(data.servers)
+        ? data.servers
+        : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
+
+      if (keepExistingOnEmpty && rawServers.length === 0) {
+        isLoading.value = false
+        return false
+      }
+
+      playbackBuffers.clear()
+      servers.value = mergeServersIntoList(rawServers)
       replayLatestReportUpdates(data)
+      recomputeStats(now.value)
+      updated = rawServers.length > 0
+
+      sysConfig.value = {
+        show_price: data.sysConfig?.show_price ?? true,
+        show_expire: data.sysConfig?.show_expire ?? true,
+        show_tf: data.sysConfig?.show_tf ?? true,
+        show_three_net_details: data.sysConfig?.show_three_net_details ?? false,
+        custom_ct_name: data.sysConfig?.custom_ct_name || sysConfig.value.custom_ct_name,
+        custom_cu_name: data.sysConfig?.custom_cu_name || sysConfig.value.custom_cu_name,
+        custom_cm_name: data.sysConfig?.custom_cm_name || sysConfig.value.custom_cm_name,
+        custom_bd_name: data.sysConfig?.custom_bd_name || sysConfig.value.custom_bd_name,
+        node_1_name: data.sysConfig?.node_1_name || sysConfig.value.node_1_name,
+        node_2_name: data.sysConfig?.node_2_name || sysConfig.value.node_2_name,
+        node_3_name: data.sysConfig?.node_3_name || sysConfig.value.node_3_name,
+        node_4_name: data.sysConfig?.node_4_name || sysConfig.value.node_4_name,
+        frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes,
+        display_mode: normalizeDisplayMode(data.sysConfig?.display_mode),
+        site_title: sysConfig.value.site_title || DEFAULT_SITE_TITLE,
+        theme_options: sysConfig.value.theme_options,
+        latency_window: data.sysConfig?.latency_window || sysConfig.value.latency_window
+      }
+
+      drawMarkers()
+      isLoading.value = false
+      return updated
     } catch (e) {
-      console.log('[INFO] Multi-site refresh error:', e)
+      console.log('[INFO] Full refresh pending...', e)
+      isLoading.value = false
+      return false
     }
-
-    isLoading.value = false
-    return
-  }
-
-  // Single-site fallback
+  })()
   try {
-    const data = await fetchServersAll()
-    if (!data) return
-
-    const rawServers = Array.isArray(data.servers)
-      ? data.servers
-      : Object.entries(data.latestMetricsMap || {}).map(([id, metrics]) => ({ id, ...metrics }))
-
-    servers.value = mergeServersIntoList(rawServers)
-    replayLatestReportUpdates(data)
-    recomputeStats(now.value)
-
-    sysConfig.value = {
-      show_price: data.sysConfig?.show_price ?? true,
-      show_expire: data.sysConfig?.show_expire ?? true,
-      show_tf: data.sysConfig?.show_tf ?? true,
-      show_three_net_details: data.sysConfig?.show_three_net_details ?? false,
-      custom_ct_name: data.sysConfig?.custom_ct_name || sysConfig.value.custom_ct_name,
-      custom_cu_name: data.sysConfig?.custom_cu_name || sysConfig.value.custom_cu_name,
-      custom_cm_name: data.sysConfig?.custom_cm_name || sysConfig.value.custom_cm_name,
-      custom_bd_name: data.sysConfig?.custom_bd_name || sysConfig.value.custom_bd_name,
-      node_1_name: data.sysConfig?.node_1_name || sysConfig.value.node_1_name,
-      node_2_name: data.sysConfig?.node_2_name || sysConfig.value.node_2_name,
-      node_3_name: data.sysConfig?.node_3_name || sysConfig.value.node_3_name,
-      node_4_name: data.sysConfig?.node_4_name || sysConfig.value.node_4_name,
-      frontend_ws_timeout_minutes: sysConfig.value.frontend_ws_timeout_minutes,
-      display_mode: normalizeDisplayMode(data.sysConfig?.display_mode),
-      site_title: sysConfig.value.site_title || DEFAULT_SITE_TITLE,
-      theme_options: sysConfig.value.theme_options,
-      latency_window: data.sysConfig?.latency_window || sysConfig.value.latency_window
-    }
-
-    drawMarkers()
-    isLoading.value = false
-  } catch (e) {
-    console.log('[INFO] Full refresh pending...', e)
-    isLoading.value = false
+    return await activeRefreshPromise
+  } finally {
+    activeRefreshPromise = null
   }
+}
+
+const refreshDashboardAfterGap = async ({ force = false } = {}) => {
+  if (isUnmounted || (typeof document !== 'undefined' && document.hidden)) return false
+  const nowTs = Date.now()
+  if (!force) {
+    if (nowTs - lastGapRefreshAt < LATENCY_GAP_REFRESH_COOLDOWN_MS) return false
+    if (nowTs - lastGapRefreshAttemptAt < LATENCY_GAP_RETRY_COOLDOWN_MS) return false
+  }
+  lastGapRefreshAttemptAt = nowTs
+  const updated = await refreshData({ keepExistingOnEmpty: true })
+  if (updated) lastGapRefreshAt = Date.now()
+  return updated
 }
 
 // -------------------------------------------------------------------------
@@ -1090,6 +1138,7 @@ const refreshData = async () => {
 // -------------------------------------------------------------------------
 let liveSockets = []
 let liveConnectionClosedByUser = false
+let isUnmounted = false
 let themeObserver = null
 let timeUpdateInterval = null
 
@@ -1102,8 +1151,20 @@ const stopLiveSockets = () => {
   liveConnected.value = false
 }
 
+const handleLiveSocketStatus = (state, { connected }) => {
+  if (connected) {
+    if (state.hadDisconnected && hasStaleLatencyWindow(servers.value, Date.now())) {
+      refreshDashboardAfterGap()
+    }
+    state.hasConnectedOnce = true
+    state.hadDisconnected = false
+  } else if (state.hasConnectedOnce) {
+    state.hadDisconnected = true
+  }
+}
+
 const startLiveSocket = () => {
-  if (typeof document !== 'undefined' && document.hidden) {
+  if (isUnmounted || (typeof document !== 'undefined' && document.hidden)) {
     stopLiveSockets()
     return
   }
@@ -1124,6 +1185,7 @@ const startLiveSocket = () => {
   // 如果没有配置多个 API bases，使用原来的单连接方式
   if (bases.length === 0) {
     const allIds = servers.value.map(s => s.id).filter(Boolean)
+    const socketState = { hasConnectedOnce: false, hadDisconnected: false }
     liveSockets = [createLiveSocket('all', {
       replay: false,
       timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
@@ -1131,8 +1193,9 @@ const startLiveSocket = () => {
       onTimeout: () => {
         showLiveTimeoutModal.value = true
       },
-      onStatus: ({ connected }) => {
-        liveConnected.value = !!connected
+      onStatus: (status) => {
+        liveConnected.value = !!status.connected
+        handleLiveSocketStatus(socketState, status)
       }
     }, 0, allIds)]
     return
@@ -1142,6 +1205,7 @@ const startLiveSocket = () => {
   liveSockets = bases.map((_, index) => {
     const ids = idsByIndex.get(index)
     if (!ids || ids.length === 0) return null
+    const socketState = { hasConnectedOnce: false, hadDisconnected: false }
     return createLiveSocket('all', {
       replay: false,
       timeoutMinutes: sysConfig.value.frontend_ws_timeout_minutes,
@@ -1149,12 +1213,29 @@ const startLiveSocket = () => {
       onTimeout: () => {
         showLiveTimeoutModal.value = true
       },
-      onStatus: ({ connected }) => {
+      onStatus: (status) => {
         const anyConnected = liveSockets.some(s => s && s.isConnected)
         liveConnected.value = anyConnected
+        handleLiveSocketStatus(socketState, status)
       }
     }, index, ids)
   }).filter(Boolean)
+}
+
+const resumeLiveDashboard = async ({ reconnectExisting = false } = {}) => {
+  if (isUnmounted || (typeof document !== 'undefined' && document.hidden)) return
+  if (hasStaleLatencyWindow(servers.value, Date.now())) {
+    stopLiveSockets()
+    await refreshDashboardAfterGap({ force: true })
+    if (isUnmounted || document.hidden || showLiveTimeoutModal.value || liveConnectionClosedByUser) return
+    startLiveSocket()
+    return
+  }
+  if (liveSockets.length === 0) {
+    startLiveSocket()
+  } else if (reconnectExisting) {
+    liveSockets.forEach(socket => socket?.reconnect())
+  }
 }
 
 const closeLiveConnection = () => {
@@ -1166,11 +1247,7 @@ const closeLiveConnection = () => {
 const continueLiveConnection = () => {
   showLiveTimeoutModal.value = false
   liveConnectionClosedByUser = false
-  if (liveSockets.length === 0) {
-    startLiveSocket()
-    return
-  }
-  liveSockets.forEach(socket => socket?.reconnect())
+  resumeLiveDashboard({ reconnectExisting: true })
 }
 
 const handleVisibility = () => {
@@ -1178,12 +1255,8 @@ const handleVisibility = () => {
     stopLiveSockets()
   } else if (showLiveTimeoutModal.value || liveConnectionClosedByUser) {
     return
-  } else if (liveSockets.length === 0) {
-    startLiveSocket()
   } else {
-    liveSockets.forEach(socket => {
-      if (socket) socket.reconnect()
-    })
+    resumeLiveDashboard({ reconnectExisting: true })
   }
 }
 
@@ -1362,6 +1435,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   document.removeEventListener('visibilitychange', handleVisibility)
   document.removeEventListener('click', closeFilterMoreOnOutsideClick)
   window.removeEventListener('resize', scheduleFilterMeasurement)
