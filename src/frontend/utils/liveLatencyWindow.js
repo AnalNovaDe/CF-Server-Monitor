@@ -4,6 +4,24 @@
 // window shifts left by one bucket each time a live sample crosses the bucket boundary.
 const KEYS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4']
 
+export function countSkippedLatencyBuckets(series, ts) {
+  if (!Array.isArray(series) || series.length < 2 || !Number.isFinite(ts)) return 0
+  const last = series[series.length - 1]
+  const prev = series[series.length - 2]
+  const width = last?.ts - prev?.ts
+  if (!(width > 0) || ts < last.ts) return 0
+  const steps = Math.floor((ts - last.ts) / width)
+  return steps > 1 ? steps - 1 : 0
+}
+
+export function hasStaleLatencyWindow(servers, nowTs = Date.now()) {
+  if (!Array.isArray(servers) || !Number.isFinite(nowTs)) return false
+  return servers.some(server => (
+    countSkippedLatencyBuckets(server?.ping, nowTs) > 0 ||
+    countSkippedLatencyBuckets(server?.loss, nowTs) > 0
+  ))
+}
+
 export function applyLiveLatencySample(series, data, ts, metric) {
   if (!Array.isArray(series) || series.length < 2 || !data || !Number.isFinite(ts)) return series
   const last = series[series.length - 1]

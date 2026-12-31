@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { applyLiveLatencySample } from '../src/frontend/utils/liveLatencyWindow.js';
+import {
+  applyLiveLatencySample,
+  countSkippedLatencyBuckets,
+  hasStaleLatencyWindow
+} from '../src/frontend/utils/liveLatencyWindow.js';
 
 const W = 360000;
 const base = [0, 1, 2, 3].map(i => ({ ts: 1000 + i * W, ct: 50 + i, cu: 60 }));
@@ -40,4 +44,17 @@ test('ignores samples without latency fields, old samples and invalid windows', 
   assert.equal(applyLiveLatencySample(base, { ping_ct: 1 }, 0, 'ping'), base);
   assert.equal(applyLiveLatencySample([base[0]], { ping_ct: 1 }, base[0].ts + 1, 'ping').length, 1);
   assert.equal(applyLiveLatencySample(undefined, { ping_ct: 1 }, 1, 'ping'), undefined);
+});
+
+test('detects skipped latency buckets and stale dashboard windows', () => {
+  assert.equal(countSkippedLatencyBuckets(base, base[3].ts + 1000), 0);
+  assert.equal(countSkippedLatencyBuckets(base, base[3].ts + W + 1000), 0, 'adjacent next bucket skips nothing');
+  assert.equal(countSkippedLatencyBuckets(base, base[3].ts + 2 * W), 1);
+  assert.equal(countSkippedLatencyBuckets(base, base[3].ts + 4 * W + 10), 3);
+  assert.equal(countSkippedLatencyBuckets([base[0]], base[0].ts + 5 * W), 0);
+
+  assert.equal(hasStaleLatencyWindow([{ ping: base, loss: base }], base[3].ts + W + 5000), false);
+  assert.equal(hasStaleLatencyWindow([{ ping: base, loss: [] }], base[3].ts + 2 * W + 1), true);
+  assert.equal(hasStaleLatencyWindow([{ ping: [], loss: base }], base[3].ts + 2 * W + 1), true);
+  assert.equal(hasStaleLatencyWindow([], base[3].ts + 10 * W), false);
 });
